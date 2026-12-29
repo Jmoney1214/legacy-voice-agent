@@ -1,111 +1,148 @@
 // Vapi Voice Agent Backend — Legacy Wine & Liquor
-// Handles function calls from Vapi: check_inventory, log_caller, add_to_waitlist
+//
+// Handles every server-side webhook from Vapi:
+//   - assistant-request   personalize per caller (returning customer greeting)
+//   - tool-calls          check_inventory / log_caller / add_to_waitlist
+//   - function-call       legacy single-tool format (kept for compat)
+//   - end-of-call-report  call_logs upsert, customer upsert, SMS follow-up,
+//                         n8n forward driven by Vapi structuredData
+//
+// Single data layer: Supabase. Inventory matching is pure Postgres
+// (pg_trgm + tsvector via the search_inventory RPC); no KV cache, no
+// external embedding service.
 
-let cachedToken = null;
-let tokenExpiry = 0;
+const FETCH_TIMEOUT_MS = 4000;
+const FALLBACK_RESULT = "I'm having trouble looking that up right now. Can I have someone call you back?";
 
 export default {
   async fetch(request, env) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "POST, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type",
-        },
-      });
-    }
-
     if (request.method !== "POST") {
       return Response.json({ error: "POST only" }, { status: 405 });
     }
 
+    if (env.VAPI_WEBHOOK_SECRET) {
+      const provided = request.headers.get("x-vapi-secret") || request.headers.get("x-vapi-signature");
+      if (provided !== env.VAPI_WEBHOOK_SECRET) {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+    }
+
+    let message;
     try {
       const body = await request.json();
-      const message = body.message;
+      message = body.message;
+    } catch {
+      return Response.json({ error: "invalid json" }, { status: 400 });
+    }
 
-      if (!message) {
-        return Response.json({ error: "No message" }, { status: 400 });
-      }
+    if (!message) {
+      return Response.json({ error: "No message" }, { status: 400 });
+    }
 
-      // Handle function calls from Vapi (both old "function-call" and new "tool-calls" format)
-      if (message.type === "function-call") {
-        const fn = message.functionCall;
-        const params = fn.parameters || {};
-        return await routeFunctionCall(fn.name, params, message, env);
-      }
-
-      if (message.type === "tool-calls") {
-        const toolCalls = message.toolCallList || message.toolCalls || [];
-        const results = [];
-        for (const tc of toolCalls) {
-          const fn = tc.function || tc;
-          const name = fn.name || "";
-          const params = typeof fn.arguments === "string" ? JSON.parse(fn.arguments) : (fn.arguments || fn.parameters || {});
-          const res = await routeFunctionCall(name, params, message, env);
-          const resBody = await res.clone().json();
-          results.push({
-            toolCallId: tc.id || tc.toolCallId || "",
-            result: resBody.results ? resBody.results[0].result : JSON.stringify(resBody),
-          });
+    try {
+      switch (message.type) {
+        case "assistant-request":
+          return await handleAssistantRequest(message, env);
+        case "function-call": {
+          const fn = message.functionCall || {};
+          return await routeFunctionCall(fn.name, fn.parameters || {}, message, env);
         }
-        return Response.json({ results });
+        case "tool-calls":
+          return await handleToolCalls(message, env);
+        case "end-of-call-report":
+          return await handleEndOfCall(message, env);
+        default:
+          return Response.json({ ok: true });
       }
-
-      // Handle end-of-call report
-      if (message.type === "end-of-call-report") {
-        return await handleEndOfCall(message, env);
-      }
-
-      // Handle other Vapi message types (status-update, etc.)
-      return Response.json({ ok: true });
     } catch (err) {
-      console.error("Worker error:", err.message, err.stack);
-      return Response.json({
-        results: [{ result: "I'm having trouble looking that up right now. Can I have someone call you back?" }],
-      });
+      console.error("Worker error:", message.type, err.message, err.stack);
+      if (message.type === "function-call" || message.type === "tool-calls") {
+        return Response.json({ results: [{ result: FALLBACK_RESULT }] });
+      }
+      return Response.json({ ok: true });
     }
   },
 };
 
-// --- Lightspeed OAuth Token ---
+// ===========================================================================
+// assistant-request: personalize per caller
+// ===========================================================================
 
-async function getAccessToken(env) {
-  const now = Date.now();
-  if (cachedToken && now < tokenExpiry) {
-    return cachedToken;
+async function handleAssistantRequest(message, env) {
+  const phone = message.call?.customer?.number || null;
+  const baseAssistantId = env.VAPI_ASSISTANT_ID;
+
+  if (!phone || !baseAssistantId) {
+    return Response.json(baseAssistantId ? { assistantId: baseAssistantId } : { ok: true });
   }
 
-  const res = await fetch("https://cloud.merchantos.com/oauth/access_token.php", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      client_id: env.LIGHTSPEED_CLIENT_ID,
-      client_secret: env.LIGHTSPEED_CLIENT_SECRET,
-      refresh_token: env.LIGHTSPEED_REFRESH_TOKEN,
-    }),
+  const customer = await lookupCustomer(phone, env);
+  const firstName = pickFirstName(customer?.name);
+  const isReturning = !!customer && (customer.call_count ?? 0) > 0;
+
+  const firstMessage = isReturning && firstName
+    ? `Hey ${firstName}, welcome back to Legacy. What can I help you find today?`
+    : isReturning
+      ? "Welcome back to Legacy Wine and Liquor. What can I help you find today?"
+      : "Thanks for calling Legacy Wine and Liquor. How can I help you today?";
+
+  return Response.json({
+    assistantId: baseAssistantId,
+    assistantOverrides: {
+      firstMessage,
+      variableValues: {
+        caller_name: firstName || "",
+        is_returning: isReturning ? "yes" : "no",
+        last_products: (customer?.last_products_discussed || []).join(", "),
+      },
+    },
   });
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Token refresh failed: ${res.status} ${text}`);
-  }
-
-  const data = await res.json();
-  cachedToken = data.access_token;
-  // Cache for 50 minutes (tokens last 1 hour)
-  tokenExpiry = now + 50 * 60 * 1000;
-
-  // If we got a new refresh token, log it (Lightspeed rotates them)
-  if (data.refresh_token && data.refresh_token !== env.LIGHTSPEED_REFRESH_TOKEN) {
-    console.log("NEW REFRESH TOKEN:", data.refresh_token);
-  }
-
-  return cachedToken;
 }
 
-// --- Route function calls ---
+async function lookupCustomer(phone, env) {
+  try {
+    const url = `${env.SUPABASE_URL}/rest/v1/customers?phone=eq.${encodeURIComponent(phone)}&select=name,call_count,last_products_discussed&limit=1`;
+    const res = await timedFetch(url, { headers: supabaseHeaders(env) });
+    if (!res.ok) return null;
+    const rows = await res.json();
+    return rows[0] || null;
+  } catch (err) {
+    console.error("customer lookup failed:", err.message);
+    return null;
+  }
+}
+
+function pickFirstName(name) {
+  if (!name) return null;
+  const first = String(name).trim().split(/\s+/)[0];
+  return first && first.length > 1 ? first : null;
+}
+
+// ===========================================================================
+// tool-calls: per-call try/catch so one bad arguments JSON doesn't drop batch
+// ===========================================================================
+
+async function handleToolCalls(message, env) {
+  const toolCalls = message.toolCallList || message.toolCalls || [];
+  const results = [];
+  for (const tc of toolCalls) {
+    const toolCallId = tc.id || tc.toolCallId || "";
+    try {
+      const fn = tc.function || tc;
+      const name = fn.name || "";
+      const rawArgs = fn.arguments ?? fn.parameters ?? {};
+      const params = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
+      const res = await routeFunctionCall(name, params, message, env);
+      const resBody = await res.clone().json();
+      const result = resBody.results?.[0]?.result ?? FALLBACK_RESULT;
+      results.push({ toolCallId, result });
+    } catch (err) {
+      console.error("tool-call failed:", toolCallId, err.message);
+      results.push({ toolCallId, result: FALLBACK_RESULT });
+    }
+  }
+  return Response.json({ results });
+}
 
 async function routeFunctionCall(name, params, message, env) {
   switch (name) {
@@ -114,7 +151,7 @@ async function routeFunctionCall(name, params, message, env) {
     case "log_caller":
       return await handleLogCaller(params, message.call || {}, env);
     case "add_to_waitlist":
-      return await handleAddToWaitlist(params, env);
+      return await handleAddToWaitlist(params, message.call || {}, env);
     default:
       return Response.json({
         results: [{ result: "I don't have that function available. Let me connect you with our team." }],
@@ -122,115 +159,121 @@ async function routeFunctionCall(name, params, message, env) {
   }
 }
 
-// --- check_inventory (Supabase — fast, 16,797 items) ---
+// ===========================================================================
+// check_inventory: search_inventory RPC (pg_trgm + tsvector)
+//                  -> embed-query Edge Function (concept search)
+//                  -> ILIKE fallback
+// ===========================================================================
 
 async function handleCheckInventory(params, env) {
-  const product = params.product_name || params.product || "";
+  const product = (params.product_name || params.product || "").trim();
   if (!product) {
     return Response.json({
       results: [{ result: "What product are you looking for? I can check our inventory." }],
     });
   }
 
-  // Build search — prioritize in-stock items with price, filter junk
-  const searchTerm = product.replace(/[^a-zA-Z0-9\s]/g, "").trim();
-  const keywords = searchTerm.split(/\s+/).filter((w) => w.length > 1);
+  // 1. Lexical: pg_trgm + tsvector. Fast, free, handles SKU/typo queries.
+  let items = await rpcSearch(product, env);
 
-  // PostgREST doesn't support fuzzy/apostrophe-aware search via ILIKE.
-  // Use Supabase RPC to call a postgres function for better matching.
-  // For now, use multiple ILIKE patterns — try with and without common endings (s, 's)
-  // and use price > 0 to filter junk items.
-  let url = `${env.SUPABASE_URL}/rest/v1/rpc/search_inventory`;
-  const searchQuery = keywords.join(" ");
-
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      apikey: env.SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ search_query: searchQuery }),
-  });
-
-  // If RPC doesn't exist, fall back to ILIKE
-  let items;
-  if (res.ok) {
-    items = await res.json();
+  // 2. Concept-level fallback when lexical produces nothing — e.g.
+  //    "something smooth and sweet" -> cream liqueurs.
+  if (!items?.length) {
+    items = await semanticSearch(product, env);
   }
 
-  if (!items || items.length === 0) {
-    // Fallback: ILIKE with price filter, try each keyword separately
-    let fallbackUrl = `${env.SUPABASE_URL}/rest/v1/inventory?select=description,price,qoh,in_stock,category&price=gt.0&order=in_stock.desc,qoh.desc.nullslast&limit=5`;
-    for (const kw of keywords) {
-      // Strip trailing 's' to handle "Titos" matching "TITO'S"
-      const root = kw.replace(/s$/i, "");
-      fallbackUrl += `&description=ilike.*${encodeURIComponent(root)}*`;
-    }
+  // 3. Last-ditch ILIKE so we don't go silent if both RPCs are missing.
+  if (!items?.length) {
+    const keywords = product.replace(/[^a-zA-Z0-9\s]/g, "").trim().split(/\s+/).filter((w) => w.length > 1);
+    items = await ilikeSearch(keywords, env);
+  }
 
-    const fallbackRes = await fetch(fallbackUrl, {
+  if (!items?.length) {
+    const response = `I don't see ${product} in our current inventory. I can add you to our notification list so you're the first to know when it comes in. Can I get your name and number?`;
+    return Response.json({ results: [{ result: response }] });
+  }
+
+  return Response.json({ results: [{ result: formatInventoryResponse(items) }] });
+}
+
+async function semanticSearch(query, env) {
+  if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) return null;
+  try {
+    const res = await timedFetch(`${env.SUPABASE_URL}/functions/v1/embed-query`, {
+      method: "POST",
       headers: {
-        apikey: env.SUPABASE_ANON_KEY,
         Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
+        apikey: env.SUPABASE_ANON_KEY,
+        "Content-Type": "application/json",
       },
+      body: JSON.stringify({ query, match_count: 5, min_similarity: 0.4 }),
     });
-    if (fallbackRes.ok) {
-      items = await fallbackRes.json();
-    }
+    if (!res.ok) return null;
+    const json = await res.json();
+    return Array.isArray(json?.matches) ? json.matches : null;
+  } catch (err) {
+    console.error("semanticSearch failed:", err.message);
+    return null;
   }
+}
 
-  if (!items || items.length === 0) {
-    return Response.json({
-      results: [{
-        result: `I don't see ${product} in our current inventory. I can add you to our notification list so you're the first to know when it comes in. Can I get your name and number?`,
-      }],
+async function rpcSearch(searchQuery, env) {
+  try {
+    const res = await timedFetch(`${env.SUPABASE_URL}/rest/v1/rpc/search_inventory`, {
+      method: "POST",
+      headers: { ...supabaseHeaders(env), "Content-Type": "application/json" },
+      body: JSON.stringify({ search_query: searchQuery }),
     });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (err) {
+    console.error("rpcSearch failed:", err.message);
+    return null;
   }
+}
 
-  const results = [];
+async function ilikeSearch(keywords, env) {
+  if (!keywords?.length) return null;
+  let url = `${env.SUPABASE_URL}/rest/v1/inventory?select=description,price,qoh,in_stock,category&price=gt.0&order=in_stock.desc,qoh.desc.nullslast&limit=5`;
+  for (const kw of keywords) {
+    const root = kw.replace(/s$/i, "");
+    url += `&description=ilike.*${encodeURIComponent(root)}*`;
+  }
+  try {
+    const res = await timedFetch(url, { headers: supabaseHeaders(env) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (err) {
+    console.error("ilikeSearch failed:", err.message);
+    return null;
+  }
+}
+
+function formatInventoryResponse(items) {
+  const lines = [];
   for (const item of items.slice(0, 3)) {
     const name = item.description || "Unknown";
     const price = item.price && parseFloat(item.price) > 0
       ? `$${parseFloat(item.price).toFixed(2)}`
       : "price not listed";
     const qoh = item.qoh || 0;
-
-    if (qoh > 0) {
-      results.push(`${name} — ${price}, ${qoh} in stock`);
-    } else {
-      results.push(`${name} — ${price}, currently out of stock`);
-    }
+    lines.push(qoh > 0
+      ? `${name} — ${price}, ${qoh} in stock`
+      : `${name} — ${price}, currently out of stock`);
   }
 
-  let response;
-  if (results.length === 1) {
+  if (lines.length === 1) {
     const qoh = items[0].qoh || 0;
-    if (qoh > 0) {
-      response = `Yes, we have ${results[0]}. Want me to set one aside for you?`;
-    } else {
-      response = `We have ${items[0].description} but it's currently out of stock. I can add you to our notification list so you're the first to know when it comes in. Can I get your name and number?`;
-    }
-  } else {
-    response = `Here's what I found: ${results.join(". ")}. Any of those sound right?`;
+    return qoh > 0
+      ? `Yes, we have ${lines[0]}. Want me to set one aside for you?`
+      : `We have ${items[0].description} but it's currently out of stock. I can add you to our notification list so you're the first to know when it comes in. Can I get your name and number?`;
   }
-
-  return Response.json({ results: [{ result: response }] });
+  return `Here's what I found: ${lines.join(". ")}. Any of those sound right?`;
 }
 
-function getQoh(item) {
-  let qoh = 0;
-  if (item.ItemShops && item.ItemShops.ItemShop) {
-    const shops = Array.isArray(item.ItemShops.ItemShop)
-      ? item.ItemShops.ItemShop
-      : [item.ItemShops.ItemShop];
-    for (const shop of shops) {
-      qoh += parseInt(shop.qoh || 0, 10);
-    }
-  }
-  return qoh;
-}
-
-// --- log_caller ---
+// ===========================================================================
+// log_caller, add_to_waitlist
+// ===========================================================================
 
 async function handleLogCaller(params, callInfo, env) {
   const payload = {
@@ -240,160 +283,237 @@ async function handleLogCaller(params, callInfo, env) {
     outcome: params.callback_requested ? "callback_requested" : "info_provided",
     wants_notification: false,
     transferred: false,
+    vapi_call_id: callInfo?.id || null,
     created_at: new Date().toISOString(),
   };
-
   await insertCallLog(payload, env);
-
-  return Response.json({
-    results: [{ result: "Got it, I've noted that down." }],
-  });
+  return Response.json({ results: [{ result: "Got it, I've noted that down." }] });
 }
 
-// --- add_to_waitlist ---
+async function handleAddToWaitlist(params, callInfo, env) {
+  const phone = params.phone_number || params.phone || callInfo?.customer?.number || null;
+  const product = params.product || params.product_name || null;
 
-async function handleAddToWaitlist(params, env) {
-  const payload = {
-    customer_phone: params.phone_number || params.phone || null,
-    customer_name: params.caller_name || params.name || null,
-    product_requested: params.product || params.product_name || null,
-  };
-
-  // Insert into restock_interest
-  const res = await fetch(`${env.SUPABASE_URL}/rest/v1/restock_interest`, {
-    method: "POST",
-    headers: {
-      apikey: env.SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
-      "Content-Type": "application/json",
-      Prefer: "return=minimal",
-    },
-    body: JSON.stringify(payload),
-  });
-
-  if (!res.ok) {
-    console.error("Supabase restock insert failed:", await res.text());
+  if (!phone) {
+    return Response.json({
+      results: [{ result: "I just need a phone number to add you to the notification list. What's the best number to reach you?" }],
+    });
+  }
+  if (!product) {
+    return Response.json({
+      results: [{ result: "Which product would you like to be notified about?" }],
+    });
   }
 
+  const res = await timedFetch(`${env.SUPABASE_URL}/rest/v1/restock_interest`, {
+    method: "POST",
+    headers: { ...supabaseHeaders(env), "Content-Type": "application/json", Prefer: "return=minimal" },
+    body: JSON.stringify({
+      customer_phone: phone,
+      customer_name: params.caller_name || params.name || null,
+      product_requested: product,
+    }),
+  });
+  if (!res.ok) console.error("Supabase restock insert failed:", res.status);
+
   return Response.json({
-    results: [{ result: `Done — I've added you to the notification list for ${payload.product_requested || "that product"}. You'll be the first to know when it comes in.` }],
+    results: [{ result: `Done — I've added you to the notification list for ${product}. You'll be the first to know when it comes in.` }],
   });
 }
 
-// --- End of Call Report ---
+// ===========================================================================
+// end-of-call-report: idempotent log + Vapi structuredData → SMS / customer
+// ===========================================================================
 
 async function handleEndOfCall(message, env) {
   const call = message.call || {};
   const customer = call.customer || {};
+  const analysis = message.analysis || {};
+  const sd = (analysis.structuredData && typeof analysis.structuredData === "object")
+    ? analysis.structuredData
+    : {};
 
   const startedAt = call.startedAt ? new Date(call.startedAt) : null;
   const endedAt = call.endedAt ? new Date(call.endedAt) : null;
-  const duration = startedAt && endedAt
-    ? Math.round((endedAt - startedAt) / 1000)
-    : null;
+  const duration = (typeof message.durationSeconds === "number")
+    ? message.durationSeconds
+    : (startedAt && endedAt ? Math.round((endedAt - startedAt) / 1000) : null);
 
-  const payload = {
+  await upsertCallLog({
+    vapi_call_id: call.id || null,
     caller_phone: customer.number || null,
+    caller_name: sd.caller_name || null,
     call_duration: duration,
-    summary: message.summary || null,
+    summary: analysis.summary || message.summary || null,
     transcript: message.transcript || null,
     recording_url: message.recordingUrl || null,
     cost: call.cost || null,
     ended_reason: message.endedReason || null,
-    vapi_call_id: call.id || null,
+    success_score: typeof analysis.successEvaluation === "string" ? analysis.successEvaluation : null,
+    structured_data: sd,
+    sentiment: sd.sentiment || null,
+    lead_signal: sd.lead_signal || null,
     created_at: new Date().toISOString(),
-  };
+  }, env);
 
-  await insertCallLog(payload, env);
-
-  // Also upsert into customers table if we have a phone number
   if (customer.number) {
-    await upsertCustomer(customer.number, message.summary, env);
+    await upsertCustomer(customer.number, sd, env);
   }
 
-  // Forward to n8n webhook for Slack notifications + additional processing
-  try {
-    await fetch("https://legacywineandliquor.app.n8n.cloud/webhook/vapi-call-complete", {
+  await maybeSendFollowUpSms(customer.number, sd, env);
+
+  if (env.N8N_WEBHOOK_URL) {
+    timedFetch(env.N8N_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message }),
-    });
-  } catch (e) {
-    console.error("n8n webhook forward failed:", e.message);
+    }).catch((e) => console.error("n8n forward failed:", e.message));
   }
 
   return Response.json({ ok: true });
 }
 
-// --- Supabase Helpers ---
+// ===========================================================================
+// Twilio SMS follow-up (driven by Vapi structuredData.next_action)
+// ===========================================================================
 
-async function insertCallLog(payload, env) {
-  const res = await fetch(`${env.SUPABASE_URL}/rest/v1/call_logs`, {
-    method: "POST",
-    headers: {
-      apikey: env.SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
-      "Content-Type": "application/json",
-      Prefer: "return=minimal",
-    },
-    body: JSON.stringify(payload),
-  });
+async function maybeSendFollowUpSms(phone, sd, env) {
+  if (!phone) return;
+  if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN || !env.TWILIO_FROM) return;
 
-  if (!res.ok) {
-    console.error("Supabase call_logs insert failed:", await res.text());
+  if (await isOptedOut(phone, env)) return;
+
+  const next = sd.next_action || inferNextAction(sd);
+  const footer = env.SMS_OPT_OUT_FOOTER || "Reply STOP to opt out.";
+  const site = env.SITE_URL || "https://legacywineandliquor.com";
+
+  let body = null;
+  if (next === "sms_waitlist_confirm") {
+    const product = (sd.products_out_of_stock || [])[0] || (sd.products_discussed || [])[0];
+    if (product) {
+      body = `Legacy: We'll text you the moment ${product} is back in stock. ${footer}`;
+    }
+  } else if (next === "sms_link") {
+    const products = (sd.products_in_stock || sd.products_discussed || []).slice(0, 2).join(" + ");
+    body = products
+      ? `Legacy: Thanks for calling. Browse ${products} and order at ${site} — we ship to 47 states. ${footer}`
+      : `Legacy: Thanks for calling. Browse and order at ${site} — we ship to 47 states. ${footer}`;
+  }
+
+  if (!body) return;
+  await sendSms(phone, body, env);
+}
+
+function inferNextAction(sd) {
+  if (sd.products_out_of_stock?.length && sd.waitlist_added) return "sms_waitlist_confirm";
+  if ((sd.products_discussed?.length || 0) > 0) return "sms_link";
+  return "no_action";
+}
+
+async function isOptedOut(phone, env) {
+  try {
+    const res = await timedFetch(
+      `${env.SUPABASE_URL}/rest/v1/sms_opt_outs?phone=eq.${encodeURIComponent(phone)}&select=phone&limit=1`,
+      { headers: supabaseHeaders(env) }
+    );
+    if (!res.ok) return false;
+    const rows = await res.json();
+    return Array.isArray(rows) && rows.length > 0;
+  } catch {
+    return false;
   }
 }
 
-async function upsertCustomer(phone, summary, env) {
-  // Check if customer exists by phone
-  const checkRes = await fetch(
-    `${env.SUPABASE_URL}/rest/v1/customers?phone=eq.${encodeURIComponent(phone)}&limit=1`,
-    {
+async function sendSms(to, body, env) {
+  const auth = btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`);
+  const url = `https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`;
+  try {
+    const res = await timedFetch(url, {
+      method: "POST",
       headers: {
-        apikey: env.SUPABASE_ANON_KEY,
-        Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
+        Authorization: `Basic ${auth}`,
+        "Content-Type": "application/x-www-form-urlencoded",
       },
+      body: new URLSearchParams({ To: to, From: env.TWILIO_FROM, Body: body }),
+    });
+    if (!res.ok) {
+      console.error("Twilio SMS failed:", res.status);
     }
-  );
+  } catch (err) {
+    console.error("Twilio SMS error:", err.message);
+  }
+}
 
-  if (checkRes.ok) {
-    const existing = await checkRes.json();
-    if (existing.length > 0) {
-      // Update existing customer
-      await fetch(
-        `${env.SUPABASE_URL}/rest/v1/customers?phone=eq.${encodeURIComponent(phone)}`,
-        {
-          method: "PATCH",
-          headers: {
-            apikey: env.SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
-            "Content-Type": "application/json",
-            Prefer: "return=minimal",
-          },
-          body: JSON.stringify({
-            source: "phone_call",
-            product_interests: summary,
-            updated_at: new Date().toISOString(),
-          }),
-        }
-      );
-    } else {
-      // Insert new customer
-      await fetch(`${env.SUPABASE_URL}/rest/v1/customers`, {
-        method: "POST",
-        headers: {
-          apikey: env.SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
-          "Content-Type": "application/json",
-          Prefer: "return=minimal",
-        },
-        body: JSON.stringify({
-          phone,
-          source: "phone_call",
-          product_interests: summary,
-          email: `phone_${phone.replace(/\+/g, "")}@placeholder.local`,
-        }),
-      });
-    }
+// ===========================================================================
+// Supabase helpers
+// ===========================================================================
+
+function supabaseHeaders(env) {
+  return {
+    apikey: env.SUPABASE_ANON_KEY,
+    Authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
+  };
+}
+
+async function insertCallLog(payload, env) {
+  const res = await timedFetch(`${env.SUPABASE_URL}/rest/v1/call_logs`, {
+    method: "POST",
+    headers: { ...supabaseHeaders(env), "Content-Type": "application/json", Prefer: "return=minimal" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) console.error("call_logs insert failed:", res.status);
+}
+
+// Idempotent end-of-call write keyed on vapi_call_id (partial UNIQUE index).
+// If vapi_call_id is null we fall back to a plain insert.
+async function upsertCallLog(payload, env) {
+  if (!payload.vapi_call_id) return insertCallLog(payload, env);
+  const url = `${env.SUPABASE_URL}/rest/v1/call_logs?on_conflict=vapi_call_id`;
+  const res = await timedFetch(url, {
+    method: "POST",
+    headers: {
+      ...supabaseHeaders(env),
+      "Content-Type": "application/json",
+      Prefer: "resolution=merge-duplicates,return=minimal",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) console.error("call_logs upsert failed:", res.status);
+}
+
+// Single-statement upsert keyed on phone — requires UNIQUE (phone) index.
+async function upsertCustomer(phone, sd, env) {
+  const body = {
+    phone,
+    source: "phone_call",
+    last_call_at: new Date().toISOString(),
+    last_products_discussed: Array.isArray(sd.products_discussed) ? sd.products_discussed : null,
+    updated_at: new Date().toISOString(),
+  };
+  if (sd.caller_name) body.name = sd.caller_name;
+
+  const res = await timedFetch(`${env.SUPABASE_URL}/rest/v1/customers?on_conflict=phone`, {
+    method: "POST",
+    headers: {
+      ...supabaseHeaders(env),
+      "Content-Type": "application/json",
+      Prefer: "resolution=merge-duplicates,return=minimal",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) console.error("customers upsert failed:", res.status);
+}
+
+// ===========================================================================
+// Fetch helper with timeout
+// ===========================================================================
+
+async function timedFetch(url, init = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
   }
 }
